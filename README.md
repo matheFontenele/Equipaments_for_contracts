@@ -100,7 +100,18 @@ RELAY_PORTA=3308
 docker compose --profile relatorio-local up -d db-relay
 ```
 
-O relay encaminha `172.16.0.121:3308` para o container `controle-interno-db:3306` na rede `controle-interno`.
+O relay usa a rede do host (`network_mode: host`): escuta em `RELAY_BIND:RELAY_PORTA`
+(`172.16.0.121:3308`) e encaminha para `RELAY_DESTINO` (padrao `127.0.0.1:3307`, a porta
+publicada pelo container `controle-interno-db`). Nao depende da rede Docker
+`controle-interno`: se ela for recriada ou a maquina reiniciar, o relay volta a subir
+sozinho sem ficar "Up" sem porta.
+
+Para conferir na maquina de desenvolvimento:
+
+```bash
+ss -ltnp | grep 3308     # precisa mostrar 172.16.0.121:3308
+docker logs --tail 5 equipamentos_db_relay
+```
 
 ### 2. No servidor de testes
 
@@ -115,6 +126,8 @@ DB_RELATORIO_PASSWORD=senha-forte
 ```
 
 Recrie o container para aplicar o `.env` (`docker compose up -d --no-build app-automacao`). A barra lateral passa a exibir `Base do relatorio: 172.16.0.121:3308/aluguel_legado` e o botao **Testar conexao da base** valida o caminho antes de sincronizar. Se `DB_RELATORIO_HOST` nao estiver definido, nada muda: o botao usa `DB_LEGADO_*`.
+
+Se o app mostrar `(2003, "Can't connect to MySQL server ... Connection refused")`, o relay nao esta escutando: rode `docker compose --profile relatorio-local up -d --force-recreate db-relay` na maquina de desenvolvimento e confirme com `ss -ltnp | grep 3308`.
 
 > A ponte publica o MySQL na rede local. Use um usuario com `SELECT` apenas e restrinja a porta `3308` ao IP do servidor no firewall, por exemplo: `sudo iptables -I DOCKER-USER -p tcp --dport 3308 ! -s 172.16.0.200 -j DROP`.
 

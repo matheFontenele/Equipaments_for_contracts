@@ -26,15 +26,16 @@ services:
   # para que o servidor de testes leia o Relatório Base direto do banco desta
   # máquina. Não sobe por padrão: use --profile relatorio-local.
   # Defina RELAY_BIND no .env (ex.: 172.16.0.121) e RELAY_PORTA (padrão 3308).
+  # Usa a rede do host de propósito: na rede "banco-existente" o container
+  # ficava sem endpoint quando a rede era recriada/reboot e o relay subia
+  # "Up" sem porta nenhuma. Aqui ele encosta na porta publicada pelo banco
+  # (127.0.0.1:3307 por padrão) e se recupera sozinho após reboot.
   db-relay:
     profiles: ["relatorio-local"]
     image: alpine/socat:latest
     container_name: equipamentos_db_relay
-    command: TCP-LISTEN:3306,fork,reuseaddr TCP:controle-interno-db:3306
-    ports:
-      - "${RELAY_BIND:-127.0.0.1}:${RELAY_PORTA:-3308}:3306"
-    networks:
-      - banco-existente
+    network_mode: host
+    command: TCP-LISTEN:${RELAY_PORTA:-3308},fork,reuseaddr,bind=${RELAY_BIND:-127.0.0.1} TCP:${RELAY_DESTINO:-127.0.0.1:3307}
     restart: unless-stopped
 
   app-automacao:
