@@ -72,15 +72,11 @@ def renderizar_aba_organizacao(nome_memoria, configuracao_colunas_base, opcoes_c
         for grupo in grupos_ordenados:
             df_grupo = df_visivel[df_visivel['_GRUPO_CONTRATO'] == grupo].drop(columns=['_GRUPO_CONTRATO'])
             
-            # Adicionamos a opção vazia ("") no dropdown dos itens
-            opcoes_item_grupo = [""] if grupo == SEM_CONTRATO else [""] + obter_itens_do_contrato(nome_memoria, grupo)
-            if grupo == SEM_CONTRATO:
-                titulo_grupo = SEM_CONTRATO
-            else:
-                # Se as linhas do grupo já foram validadas para um único
-                # contrato, mostra o número daquele contrato. Nomes homônimos
-                # de municípios diferentes (que dividem o mesmo grupo) ficam
-                # sem número para não exibir o contrato errado.
+            # Contrato real do grupo (quando todas as linhas já validadas
+            # apontam para a mesma variante). Nomes homônimos de municípios
+            # diferentes ficam com id_grupo None.
+            id_grupo = None
+            if grupo != SEM_CONTRATO:
                 ids_grupo = set()
                 if "CONTRACT_ID" in df_grupo.columns:
                     ids_grupo = {
@@ -88,6 +84,16 @@ def renderizar_aba_organizacao(nome_memoria, configuracao_colunas_base, opcoes_c
                         if valor is not None and valor == valor
                     }
                 id_grupo = next(iter(ids_grupo)) if len(ids_grupo) == 1 else None
+
+            # Adicionamos a opção vazia ("") no dropdown dos itens. Com a
+            # variante resolvida, lista só os itens daquele contrato real.
+            opcoes_item_grupo = (
+                [""] if grupo == SEM_CONTRATO
+                else [""] + obter_itens_do_contrato(nome_memoria, grupo, contract_id=id_grupo)
+            )
+            if grupo == SEM_CONTRATO:
+                titulo_grupo = SEM_CONTRATO
+            else:
                 numero_grupo = numero_do_contrato(
                     nome_memoria, grupo, contract_id=id_grupo
                 )

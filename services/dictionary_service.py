@@ -166,8 +166,12 @@ def numero_do_contrato(aba, contrato_bruto, dict_mestre=None, contract_id=None):
         return ""
     return node.get("numero") or ""
 
-def obter_itens_do_contrato(aba, contrato_bruto, dict_mestre=None):
-    """Retorna os nomes dos itens (apelidos) disponíveis para o dropdown do Streamlit."""
+def obter_itens_do_contrato(aba, contrato_bruto, dict_mestre=None, contract_id=None):
+    """Retorna os nomes dos itens (apelidos) disponíveis para o dropdown do Streamlit.
+
+    Com ``contract_id`` (variante já resolvida do grupo), devolve só os itens
+    daquele contrato real; sem ele, mantém a união dos homônimos.
+    """
     if dict_mestre is None:
         dict_mestre = st.session_state.get("dict_mestre", {}).get(aba, {})
     if not dict_mestre or pd.isna(contrato_bruto) or str(contrato_bruto).strip() == "":
@@ -179,7 +183,16 @@ def obter_itens_do_contrato(aba, contrato_bruto, dict_mestre=None):
     if not chave_contrato:
         return []
 
-    return sorted({item_info["apelido_original"] for item_info in dict_mestre[chave_contrato]["itens"].values()})
+    node = dict_mestre[chave_contrato]
+    if contract_id is not None and not pd.isna(contract_id):
+        for variante in (node.get("variantes") or {}).values():
+            if str(variante.get("id")) == str(contract_id):
+                return sorted({
+                    item_info["apelido_original"]
+                    for item_info in (variante.get("itens") or {}).values()
+                })
+
+    return sorted({item_info["apelido_original"] for item_info in node["itens"].values()})
 
 # Colunas de classificação preenchidas pelo usuário na tabela.
 COLUNAS_FLAGS = ("IS_EXTRA_KIT", "IS_AVULSO")
