@@ -13,6 +13,11 @@ class MotorDeRegras:
         # pelo escudo de kits.
         self._vinculo_explicito = False
 
+        # True quando o contrato casou por nome de forma forte (substring
+        # exata ou cobertura total das palavras-chave). Kits sem item previsto
+        # mantêm o contrato nesse caso; só os matches fracos são ejetados.
+        self._match_forte = False
+
         # Índice de municípios presentes nos contratos (criado sob demanda)
         self._municipios_conhecidos = None
         
@@ -39,6 +44,9 @@ class MotorDeRegras:
     def processar_linha(self, row):
         contrato_atual = row.get('CONTRATO')
         item_atual = row.get('ITEM_DO_CONTRATO')
+        # Contrato que já veio na linha (manual/rodada anterior). O auto-preenchimento
+        # não pode apagar esse vínculo, mesmo em kit sem item.
+        contrato_original = contrato_atual
         cliente = str(row.get('CLIENTE_NOME', '')).upper()
         equip_nome = str(row.get('EQUIPAMENTO_NOME', '')).upper()
 
@@ -49,6 +57,7 @@ class MotorDeRegras:
                 return pd.Series([None, None])
 
         self._vinculo_explicito = False
+        self._match_forte = False
 
         # 2. MOTOR DE REGRAS
         for regra in self.regras:
@@ -70,8 +79,18 @@ class MotorDeRegras:
                 # Cliente mapeado por DE/PARA explícito: mantém o contrato mesmo
                 # sendo kit sem item previsto. O item fica vazio para escolha manual.
                 pass
+            elif self._match_forte:
+                # Contrato casou por nome de forma inequívoca (substring exata
+                # ou cobertura total): o kit continua no grupo do contrato,
+                # apenas com o item vazio. Evita, por exemplo, que um
+                # estabilizador da Procuradoria de Barbalha fique sem contrato.
+                pass
+            elif not self._vazio(contrato_original):
+                # A linha já tinha contrato (escolha manual ou rodada anterior):
+                # o auto-preenchimento preserva o vínculo e só deixa o item vazio.
+                pass
             else:
-                # É kit e não tem item oficial? Ejeta!
+                # Match fraco e sem item oficial? Ejeta!
                 return pd.Series([None, None])
 
         return pd.Series([contrato_atual, item_atual])
@@ -109,6 +128,7 @@ class MotorDeRegras:
             if "MTE" in cliente:
                 for c in self.opcoes_contratos:
                     if "MTE" in str(c).upper():
+                        self._match_forte = True
                         return c, item
         return contrato, item
     
@@ -118,6 +138,7 @@ class MotorDeRegras:
                 for c in self.opcoes_contratos:
                     c_limpo = str(c).upper().strip()
                     if c_limpo == "MT" or c_limpo.startswith("MT -") or c_limpo.startswith("MT "):
+                        self._match_forte = True
                         return c, item
         return contrato, item
     
@@ -209,9 +230,11 @@ class MotorDeRegras:
                 contrato_limpo = self._texto_chave(c)
                 
                 if contrato_limpo and contrato_limpo in cliente_limpo:
+                    self._match_forte = True
                     return c, item
                     
                 if len(cliente_limpo) >= 4 and cliente_limpo in contrato_limpo:
+                    self._match_forte = True
                     return c, item
 
             # =================================================================
@@ -242,6 +265,7 @@ class MotorDeRegras:
                     score_cobertura = 1.0
                 
                 if score_cobertura == 1.0:
+                    self._match_forte = True
                     return c, item
                     
                 if score_cobertura > 0.7 and score_cobertura > maior_score:

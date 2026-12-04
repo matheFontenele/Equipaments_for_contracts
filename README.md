@@ -239,6 +239,8 @@ Regras aplicadas em `services/dictionary_service.py:aplicar_regras_flags`, chama
 
 `IS_EXTRA_KIT` nao altera contrato nem item: o kit continua no grupo do proprio contrato, apenas com a caixa marcada. Por isso nao existe mais o painel separado "Extra Itens".
 
+No **Auto-Preencher**, o escudo de kits (`services/rules_engine.py`) só ejeta o contrato quando o match de nome foi fraco (similaridade parcial). Se o contrato casou de forma inequívoca — substring exata do nome ou cobertura total das palavras-chave, sempre respeitando a guarda de município — o kit mantém o contrato, com `ITEM_DO_CONTRATO` vazio. Exemplo: `P M DE BARBALHA/PROCURADORIA GERAL` + estabilizador fica no contrato `PREFEITURA MUNICIPAL DE BARBALHA | PROCURADORIA GERAL DO MUNICÍPIO`, sem item.
+
 As regras 1 e 2 sao de evento e dependem do estado anterior da linha (`df_anterior`). A regra 3 e invariante: vale em qualquer chamada das regras (carga, edicao, batch). Na carga inicial e no batch, sem estado anterior, apenas a regra 1 e aplicada e somente onde a flag ainda esta vazia, para nao sobrescrever classificacoes ja existentes.
 
 `TIPO_EQUIPAMENTO` nao existe mais na tabela nem nos Parquets.
