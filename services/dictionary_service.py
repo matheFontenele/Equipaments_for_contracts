@@ -48,25 +48,43 @@ def construir_dicionario_mestre(df_banco, aba=None):
                 "numero": valor_seguro_para_texto(row.get("contract_number")),
                 "nome_original": contrato_nome,
                 "municipios": set(),
-                "itens": {}
+                "itens": {},
+                # Contratos homônimos (mesmo nome, clientes/municípios
+                # diferentes) caem na mesma chave. Cada contrato real fica
+                # aqui com seus próprios id, número, municípios e itens.
+                "variantes": {},
             }
+
+        node = dict_map[c_norm]
+        municipios_contrato = tokens_municipio(row.get("cutomer_name"))
 
         # Município do cliente do contrato: evita casar, por exemplo, o
         # "GABINETE DO PREFEITO" de Maranguape com o cliente de Baturité.
-        dict_map[c_norm]["municipios"].update(
-            tokens_municipio(row.get("cutomer_name"))
-        )
-            
+        node["municipios"].update(municipios_contrato)
+
+        variante = node["variantes"].get(contrato_id)
+        if variante is None:
+            variante = {
+                "id": contrato_id,
+                "numero": valor_seguro_para_texto(row.get("contract_number")),
+                "municipios": set(),
+                "itens": {},
+            }
+            node["variantes"][contrato_id] = variante
+        variante["municipios"].update(municipios_contrato)
+
         # 2. Adiciona o Item (se existir) atrelado ao Contrato
         if pd.notna(item_nome) and item_nome != "":
             i_norm = normalizar(item_nome)
-            dict_map[c_norm]["itens"][i_norm] = {
+            info_item = {
                 "id": item_id,
                 "apelido_original": item_nome,
                 "quantidade_total": row.get('quantity'),
                 "quantidade_disponivel": row.get('available_quantity')
             }
-            
+            node["itens"][i_norm] = info_item
+            variante["itens"][i_norm] = info_item
+
     return dict_map
 
 def construir_dicionarios_por_aba(df_banco):
@@ -75,11 +93,43 @@ def construir_dicionarios_por_aba(df_banco):
     MOREIA) colidam na mesma chave."""
     return {aba: construir_dicionario_mestre(df_banco, aba) for aba in MAPPINGS}
 
-def numero_do_contrato(aba, contrato_bruto, dict_mestre=None):
+def selecionar_variante_do_cliente(node, cliente_nome):
+    """Escolhe o contrato real (variante) de um nó com nomes homônimos.
+
+    Ex.: "PROCURADORIA GERAL DO MUNICÍPIO" existe em Tauá, Juazeiro, Crato e
+    Barbalha. O nome do cliente do equipamento indica o município; a variante
+    com esse município é a dona do vínculo. Devolve ``None`` quando não dá
+    para decidir (sem município no cliente ou mais de um candidato).
+    """
+    if not node:
+        return None
+    variantes = list((node.get("variantes") or {}).values())
+    if len(variantes) <= 1:
+        return variantes[0] if variantes else None
+
+    municipios_cliente = tokens_municipio(cliente_nome)
+    if not municipios_cliente:
+        return None
+
+    candidatos = [
+        v for v in variantes
+        if v.get("municipios") and (v["municipios"] & municipios_cliente)
+    ]
+    if not candidatos:
+        return None
+    return max(
+        candidatos,
+        key=lambda v: (len(v["municipios"] & municipios_cliente), -len(v["municipios"])),
+    )
+
+def numero_do_contrato(aba, contrato_bruto, dict_mestre=None, contract_id=None):
     """Número de exibição (``contracts.number``) do contrato do grupo.
 
-    Usado no título do expander, antes do nome do contrato. Devolve ``""``
-    quando o contrato não está no dicionário da aba (ou não tem número).
+    Usado no título do expander, antes do nome do contrato. Com ``contract_id``
+    (o vínculo resolvido da linha/grupo) devolve o número daquela variante.
+    Sem ele, devolve o número apenas quando o nome é inequívoco; nomes
+    homônimos de municípios diferentes ficam sem número para não exibir o
+    contrato errado.
     """
     if dict_mestre is None:
         dict_mestre = st.session_state.get("dict_mestre", {}).get(aba, {})
@@ -102,7 +152,19 @@ def numero_do_contrato(aba, contrato_bruto, dict_mestre=None):
         )
     if not chave_contrato:
         return ""
-    return dict_mestre[chave_contrato].get("numero") or ""
+
+    node = dict_mestre[chave_contrato]
+    variantes = list((node.get("variantes") or {}).values())
+
+    if contract_id is not None and not pd.isna(contract_id):
+        for variante in variantes:
+            if str(variante.get("id")) == str(contract_id):
+                return variante.get("numero") or ""
+
+    numeros = {v.get("numero") for v in variantes if v.get("numero")}
+    if len(numeros) > 1:
+        return ""
+    return node.get("numero") or ""
 
 def obter_itens_do_contrato(aba, contrato_bruto, dict_mestre=None):
     """Retorna os nomes dos itens (apelidos) disponíveis para o dropdown do Streamlit."""
@@ -258,8 +320,15 @@ def aplicar_automacao_no_dataframe(df_aba, aba, dict_mestre=None, df_anterior=No
         # Contrato digitado não existe no banco? Falha.
         if not chave_contrato:
             return pd.Series([None, None, True])
-            
-        contract_id = dict_mestre[chave_contrato]["id"]
+
+        node = dict_mestre[chave_contrato]
+        # Nome homônimo em vários municípios: o cliente da linha decide qual
+        # contrato real (variante) recebe o vínculo. Sem decisão, usa o nó
+        # como antes (comportamento legado).
+        variante = selecionar_variante_do_cliente(node, row.get("CLIENTE_NOME"))
+        base = variante or node
+        contract_id = base["id"]
+        itens = base.get("itens") or {}
 
         # Tem contrato mas não tem item? Retorna só o ID do contrato.
         if pd.isna(item_atual) or str(item_atual).strip() == "" or str(item_atual) == '⬇ selecione um item':
@@ -268,8 +337,8 @@ def aplicar_automacao_no_dataframe(df_aba, aba, dict_mestre=None, df_anterior=No
         i_norm = normalizar(item_atual)
         
         # Item válido? Retorna ID do Contrato e ID do Item.
-        if i_norm in dict_mestre[chave_contrato]["itens"]:
-            item_id = dict_mestre[chave_contrato]["itens"][i_norm]["id"]
+        if i_norm in itens:
+            item_id = itens[i_norm]["id"]
             return pd.Series([contract_id, item_id, False])
             
         # Falhou na validação do item

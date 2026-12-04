@@ -219,6 +219,8 @@ Cada aba representa uma empresa (`ALUCOM`, `IP SERVICOS`, `MOREIA`, `AS SISTEMAS
 - `services/dictionary_service.py` monta um dicionario por aba (`construir_dicionarios_por_aba`); o motor de regras, os seletores de contrato/item e o preenchimento de `CONTRACT_ID`/`CONTRACT_ITEM_ID` usam apenas o dicionario da aba.
 - Cada grupo de contrato na listagem mostra o numero do contrato (`contracts.number`) antes do nome, no titulo do expander: `📄 11/2022-04 - CONTROLADORIA GERAL`. O numero vem do no do dicionario (`numero`, via `numero_do_contrato`).
 - Contratos cujo `organization_id` nao esteja em nenhum `MAPPING` continuam disponiveis em todas as abas, para nao desaparecerem do sistema.
+- **Contratos homonimos** (mesmo nome em clientes/municipios diferentes, ex.: `PROCURADORIA GERAL DO MUNICÍPIO` de Barbalha, Tauá, Crato e Juazeiro) ficam como `variantes` dentro do mesmo no. O `CONTRACT_ID`/`CONTRACT_ITEM_ID` e escolhido pela variante cujo municipio casa com o `CLIENTE_NOME` da linha (`selecionar_variante_do_cliente`), e a validacao do item usa os itens daquela variante. Sem municipio identificavel no cliente, vale o no padrao (comportamento legado).
+- O titulo do grupo mostra o numero da variante quando as linhas do grupo resolvem para um unico contrato. Nomes homonimos misturados no mesmo grupo ficam sem numero (mostrar um numero unico seria o contrato errado); o vinculo de cada linha continua correto.
 
 Como o casamento mudou, lotes gravados antes desta regra podem continuar com o contrato antigo. Rode `python batch_parquets.py --limpar` (quando aplicavel) ou use a aba `Itens Travados` para destravar e regerar os lotes afetados.
 

@@ -45,12 +45,12 @@ def _dict_mestre_por_aba_atual(dict_atual):
 
 
 def _dict_sem_numero_contrato(dict_atual):
-    """True quando algum nó de contrato do dicionário não tem ``numero``.
+    """True quando algum nó de contrato do dicionário está desatualizado.
 
-    Sessões abertas antes desta revisão foram montadas com um dicionário sem
-    ``contracts.number``. Nesse caso o dicionário é reidratado, mas as abas e
-    as edições da tela são preservadas (não se mexe em ``df_relatorio`` nem
-    nas abas).
+    Sessões abertas antes da revisão do número foram montadas sem
+    ``contracts.number``; antes da revisão dos homônimos, sem ``variantes``.
+    Nesse caso o dicionário é reidratado, mas as abas e as edições da tela são
+    preservadas (não se mexe em ``df_relatorio`` nem nas abas).
     """
     if not isinstance(dict_atual, dict):
         return False
@@ -58,7 +58,9 @@ def _dict_sem_numero_contrato(dict_atual):
         if not isinstance(contratos, dict):
             continue
         for info in contratos.values():
-            if isinstance(info, dict) and "nome_original" in info and "numero" not in info:
+            if not isinstance(info, dict) or "nome_original" not in info:
+                continue
+            if "numero" not in info or "variantes" not in info:
                 return True
     return False
 

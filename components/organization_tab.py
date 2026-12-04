@@ -77,7 +77,20 @@ def renderizar_aba_organizacao(nome_memoria, configuracao_colunas_base, opcoes_c
             if grupo == SEM_CONTRATO:
                 titulo_grupo = SEM_CONTRATO
             else:
-                numero_grupo = numero_do_contrato(nome_memoria, grupo)
+                # Se as linhas do grupo já foram validadas para um único
+                # contrato, mostra o número daquele contrato. Nomes homônimos
+                # de municípios diferentes (que dividem o mesmo grupo) ficam
+                # sem número para não exibir o contrato errado.
+                ids_grupo = set()
+                if "CONTRACT_ID" in df_grupo.columns:
+                    ids_grupo = {
+                        valor for valor in df_grupo["CONTRACT_ID"].tolist()
+                        if valor is not None and valor == valor
+                    }
+                id_grupo = next(iter(ids_grupo)) if len(ids_grupo) == 1 else None
+                numero_grupo = numero_do_contrato(
+                    nome_memoria, grupo, contract_id=id_grupo
+                )
                 titulo_grupo = f"📄 {numero_grupo} - {grupo}" if numero_grupo else f"📄 {grupo}"
 
             with st.expander(f"{titulo_grupo}  —  {len(df_grupo)} equipamento(s)", expanded=True):
