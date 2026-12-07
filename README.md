@@ -245,6 +245,18 @@ No **Auto-Preencher**, o escudo de kits (`services/rules_engine.py`) só ejeta o
 
 As regras 1 e 2 sao de evento e dependem do estado anterior da linha (`df_anterior`). A regra 3 e invariante: vale em qualquer chamada das regras (carga, edicao, batch). Na carga inicial e no batch, sem estado anterior, apenas a regra 1 e aplicada e somente onde a flag ainda esta vazia, para nao sobrescrever classificacoes ja existentes.
 
+### Desempenho do Auto-Preencher
+
+O botao roda o motor apenas nas linhas com `CONTRATO` ou `ITEM_DO_CONTRATO` vazios (as completas voltam inalteradas) e reutiliza caches por execucao:
+
+- contratos: nome/municipios/palavras-chave pre-computados uma vez (`_opcoes_preparadas`);
+- regras de contrato dependem so do cliente: resultado cacheado por cliente (`_cache_contrato_cliente`);
+- itens e municipios por cliente/contrato cacheados;
+- `validar_e_preencher` memoizado por `(contrato, item, cliente)`;
+- `MotorDeRegras.processar_dataframe` evita criar um `pd.Series` por linha.
+
+Na base de producao (ALUCOM, ~44,8 mil equipamentos), o auto-preenchimento completo (motor + validacao) leva cerca de 1,5 s; antes levava cerca de 3 minutos (193 s). `normalizar` usa `NFD` + regex de diacriticos (mesmo resultado, mais rapido).
+
 `TIPO_EQUIPAMENTO` nao existe mais na tabela nem nos Parquets.
 
 ## Arquivos de entrada

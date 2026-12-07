@@ -315,53 +315,92 @@ def aplicar_automacao_no_dataframe(df_aba, aba, dict_mestre=None, df_anterior=No
     # limpar ITEM_DO_CONTRATO (e o CONTRACT_ITEM_ID é recalculado abaixo).
     df_aba = aplicar_regras_flags(df_aba, df_anterior)
 
-    def validar_e_preencher(row):
-        contrato_atual = row.get("CONTRATO")
-        item_atual = row.get("ITEM_DO_CONTRATO")
+    # O mesmo (contrato, item, cliente) se repete em muitos equipamentos da
+    # aba. Memoiza o resultado por combinação: validar um único equipamento
+    # custa uma normalização + busca; repetir para 44 mil linhas custa caro.
+    cache_validacao = {}
 
+    def _calcular_validacao(contrato_atual, item_atual, cliente_atual):
         if pd.isna(contrato_atual) or str(contrato_atual).strip() == "":
-            return pd.Series([None, None, True])
+            return (None, None, True)
 
         c_norm = normalizar(contrato_atual)
-        
+
         chave_contrato = None
         if c_norm in dict_mestre:
             chave_contrato = c_norm
         else:
             chave_contrato = next((key for key in dict_mestre.keys() if key.startswith(c_norm + " ") or c_norm.startswith(key + " ")), None)
-        
+
         # Contrato digitado não existe no banco? Falha.
         if not chave_contrato:
-            return pd.Series([None, None, True])
+            return (None, None, True)
 
         node = dict_mestre[chave_contrato]
         # Nome homônimo em vários municípios: o cliente da linha decide qual
         # contrato real (variante) recebe o vínculo. Sem decisão, usa o nó
         # como antes (comportamento legado).
-        variante = selecionar_variante_do_cliente(node, row.get("CLIENTE_NOME"))
+        variante = selecionar_variante_do_cliente(node, cliente_atual)
         base = variante or node
         contract_id = base["id"]
         itens = base.get("itens") or {}
 
         # Tem contrato mas não tem item? Retorna só o ID do contrato.
         if pd.isna(item_atual) or str(item_atual).strip() == "" or str(item_atual) == '⬇ selecione um item':
-            return pd.Series([contract_id, None, False])
+            return (contract_id, None, False)
 
         i_norm = normalizar(item_atual)
-        
+
         # Item válido? Retorna ID do Contrato e ID do Item.
         if i_norm in itens:
             item_id = itens[i_norm]["id"]
-            return pd.Series([contract_id, item_id, False])
-            
+            return (contract_id, item_id, False)
+
         # Falhou na validação do item
-        return pd.Series([contract_id, None, True])
+        return (contract_id, None, True)
 
-    resultados = df_aba.apply(validar_e_preencher, axis=1)
-    df_aba["CONTRACT_ID"] = resultados[0]
-    df_aba["CONTRACT_ITEM_ID"] = resultados[1]
+    # Itera por posição em vez de ``apply`` (que cria um ``pd.Series`` por
+    # linha). Em abas de 40 mil equipamentos a diferença é de segundos.
+    n = len(df_aba)
+    if "CONTRATO" in df_aba.columns:
+        contratos = df_aba["CONTRATO"].tolist()
+    else:
+        contratos = [None] * n
+    if "ITEM_DO_CONTRATO" in df_aba.columns:
+        itens = df_aba["ITEM_DO_CONTRATO"].tolist()
+    else:
+        itens = [None] * n
+    if "CLIENTE_NOME" in df_aba.columns:
+        clientes = df_aba["CLIENTE_NOME"].tolist()
+    else:
+        clientes = [None] * n
 
-    erros_mask = resultados[2] == True
+    contract_ids = []
+    item_ids = []
+    erros = []
+    for contrato_atual, item_atual, cliente_atual in zip(contratos, itens, clientes):
+        chave_cache = (contrato_atual, item_atual, cliente_atual)
+        try:
+            resultado = cache_validacao.get(chave_cache)
+        except TypeError:
+            # Valor não hashable: valida sem cache.
+            resultado = _calcular_validacao(contrato_atual, item_atual, cliente_atual)
+        else:
+            if resultado is None:
+                resultado = _calcular_validacao(contrato_atual, item_atual, cliente_atual)
+                try:
+                    cache_validacao[chave_cache] = resultado
+                except TypeError:
+                    pass
+
+        contract_ids.append(resultado[0])
+        item_ids.append(resultado[1])
+        erros.append(resultado[2])
+
+    df_aba["CONTRACT_ID"] = contract_ids
+    df_aba["CONTRACT_ITEM_ID"] = item_ids
+
+    erros_mask = pd.Series(erros, index=df_aba.index) == True
     if erros_mask.sum() > 0:
         df_aba.loc[erros_mask, "ITEM_DO_CONTRATO"] = None
         df_aba.loc[erros_mask, "CONTRACT_ITEM_ID"] = None

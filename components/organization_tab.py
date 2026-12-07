@@ -150,14 +150,31 @@ def renderizar_aba_organizacao(nome_memoria, configuracao_colunas_base, opcoes_c
                 # AÇÕES DOS BOTÕES
                 # ------------------------------------------------------------
                 if clicou_ia:
-                    motor = MotorDeRegras(
-                        opcoes_contratos,
-                        st.session_state["dict_mestre"].get(nome_memoria, {}),
+                    # Só vale a pena rodar o motor nas linhas incompletas:
+                    # as já preenchidas (contrato E item) voltam inalteradas e
+                    # dominam o tempo em grupos grandes.
+                    vazio_contrato = df_editado_grupo["CONTRATO"].isna() | (
+                        df_editado_grupo["CONTRATO"].astype(str).str.strip() == ""
                     )
-                    novas_colunas = df_editado_grupo.apply(motor.processar_linha, axis=1)
-                    df_editado_grupo['CONTRATO'] = novas_colunas[0]
-                    df_editado_grupo['ITEM_DO_CONTRATO'] = novas_colunas[1]
-                    
+                    vazio_item = df_editado_grupo["ITEM_DO_CONTRATO"].isna() | (
+                        df_editado_grupo["ITEM_DO_CONTRATO"].astype(str).str.strip() == ""
+                    )
+                    indices_para_preencher = df_editado_grupo.index[vazio_contrato | vazio_item]
+
+                    if len(indices_para_preencher) > 0:
+                        with st.spinner(
+                            f"🤖 Preenchendo {len(indices_para_preencher)} equipamento(s)..."
+                        ):
+                            motor = MotorDeRegras(
+                                opcoes_contratos,
+                                st.session_state["dict_mestre"].get(nome_memoria, {}),
+                            )
+                            novas_colunas = motor.processar_dataframe(
+                                df_editado_grupo, indices_para_preencher
+                            )
+                            df_editado_grupo.loc[indices_para_preencher, "CONTRATO"] = novas_colunas["CONTRATO"].values
+                            df_editado_grupo.loc[indices_para_preencher, "ITEM_DO_CONTRATO"] = novas_colunas["ITEM_DO_CONTRATO"].values
+
                     # Atualiza diretamente via IA
                     df_aba_atual.loc[df_editado_grupo.index, df_editado_grupo.columns] = df_editado_grupo
                     st.session_state[nome_memoria] = aplicar_automacao_no_dataframe(
