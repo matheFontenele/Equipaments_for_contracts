@@ -47,7 +47,7 @@ DB_NOVO_USERNAME=root
 DB_NOVO_PASSWORD=senha-configurada-localmente
 ```
 
-O endereco depende de onde o app executa e de onde esta o MySQL. Para o MySQL `banco-novo` deste Compose, use `localhost:3307` ao executar o app no host, mas `banco-novo:3306` ao executar o app em container na rede do Compose. Portanto, ajuste `DB_NOVO_HOST` e `DB_NOVO_PORT` no `.env` conforme o contexto antes de iniciar o app. Se o banco estiver em outro servidor, informe um host/porta acessivel a partir do ambiente do app; nao presuma que o nome do servico Compose ou `host.docker.internal` seja valido para um servidor remoto. As credenciais nao precisam mudar entre contextos, a menos que o servidor exija.
+O endereco depende de onde o app executa e de onde esta o MySQL. O `docker-compose.yml` sobrescreve apenas o host e a porta **dentro do container** via `DB_NOVO_HOST_CONTAINER`/`DB_NOVO_PORT_CONTAINER` (padrao `controle-interno-db:3306`); o `.env` continua valido para execucao direta no host. Para o servidor de testes, defina os overrides com `172.16.0.121`/`3308` (relay). Se o banco estiver em outro servidor, informe um host/porta acessivel a partir do ambiente do app; nao presuma que o nome do servico Compose ou `host.docker.internal` seja valido para um servidor remoto. As credenciais nao precisam mudar entre contextos, a menos que o servidor exija.
 
 ```env
 DB_NOVO_HOST=banco-novo
@@ -57,11 +57,11 @@ DB_NOVO_USERNAME=root
 DB_NOVO_PASSWORD=senha-configurada-localmente
 ```
 
-O Compose injeta o `.env` no app sem substituir os valores `DB_NOVO_*`. Para o banco legado, use igualmente um host e porta acessiveis a partir do ambiente em que o app executa. Por seguranca, prefira um usuario MySQL com permissoes somente de leitura quando aplicavel.
+O Compose injeta o `.env` no app e aplica apenas os overrides `DB_NOVO_HOST_CONTAINER`/`DB_NOVO_PORT_CONTAINER` e `DB_LEGADO_HOST_CONTAINER`/`DB_LEGADO_PORT_CONTAINER` (host/porta vistos de dentro do container). Usuario e senha vem sempre do `.env`. Para o banco legado, use igualmente um host e porta acessiveis a partir do ambiente em que o app executa. Por seguranca, prefira usuarios MySQL com permissoes somente de leitura (`leitura_novo`, `leitura_legado`).
 
 ## Banco novo local com Docker
 
-O Compose sobe um MySQL 8.4 separado para o banco novo. Configure `DB_NOVO_DATABASE` e `DB_NOVO_PASSWORD` no `.env`; este ultimo define a senha root do servico MySQL. O app usa os cinco parametros `DB_NOVO_*` do mesmo arquivo. Para o app em container, o banco fica acessivel pela rede interna do Compose em `banco-novo:3306`; para o app executado no host, use `localhost:3307`. O Compose nao forca host, porta, usuario ou senha do app, assim as definicoes do `.env` nao sao sobrescritas.
+O Compose pode subir um MySQL 8.4 separado (`profile standalone-db`) para um banco novo vazio. Configure `DB_NOVO_DATABASE` e `DB_NOVO_PASSWORD` no `.env`; este ultimo define a senha root do servico MySQL. O app usa os cinco parametros `DB_NOVO_*` do mesmo arquivo, mas **dentro do container** o Compose sobrescreve host/porta via `DB_NOVO_HOST_CONTAINER`/`DB_NOVO_PORT_CONTAINER` (padrao `controle-interno-db:3306`). No dia a dia da maquina de desenvolvimento, o app usa o container existente `controle-interno-db` (publicado no host em `localhost:3307`); o servico `banco-novo` deste Compose e apenas para um ambiente isolado.
 
 Coloque o dump SQL em `docker/mysql/init/` antes de subir os containers. Arquivos `.sql`, `.sql.gz` e scripts executaveis nessa pasta sao processados pelo MySQL somente quando o volume do banco e criado pela primeira vez. O banco inicial e `controle-interno` (configuravel por `DB_NOVO_DATABASE` no `.env`). O dump deve criar/importar as tabelas nesse banco.
 
@@ -75,17 +75,24 @@ Para conectar com um cliente MySQL no host, use `localhost:3307`, usuario defini
 
 > Dumps sao ignorados pelo Git via `.gitignore`. Evite colocar dados sensiveis sob controle de versao.
 
-## Relatorio Base a partir do banco local (servidor de testes)
+## Bancos do servidor de testes na maquina de desenvolvimento
 
-Por padrao, o botao **Atualizar Relatorio Base** consulta o banco legado configurado em `DB_LEGADO_*`. Em um servidor de testes cujo MySQL legado esta incompleto, e possivel apontar apenas essa leitura para o banco legado da maquina de desenvolvimento, sem mexer em `DB_LEGADO_*`:
+O app do servidor de testes pode ler **os dois bancos** da maquina de desenvolvimento
+pelo `db-relay`: o refatorado (`controle-interno`) para contratos e o legado
+(`aluguel_legado`) para equipamentos/relatorio. Assim o servidor nao depende do MySQL
+local dele para o app e os dois ambientes trabalham com os mesmos dados.
 
 ### 1. Na maquina de desenvolvimento
 
-Crie um usuario MySQL somente leitura e publique o banco na rede local com o servico `db-relay`:
+Crie os usuarios somente leitura (o MySQL 8 usa `caching_sha2_password`; o pacote
+`cryptography` do `requirements.txt` e necessario para autenticar):
 
 ```sql
 CREATE USER 'leitura_legado'@'%' IDENTIFIED BY 'senha-forte';
 GRANT SELECT ON aluguel_legado.* TO 'leitura_legado'@'%';
+
+CREATE USER 'leitura_novo'@'%' IDENTIFIED BY 'outra-senha-forte';
+GRANT SELECT ON `controle-interno`.* TO 'leitura_novo'@'%';
 FLUSH PRIVILEGES;
 ```
 
@@ -115,21 +122,60 @@ docker logs --tail 5 equipamentos_db_relay
 
 ### 2. No servidor de testes
 
-No `.env` do servidor, defina a fonte exclusiva do relatorio:
+No `.env` do servidor, aponte os dois bancos e o relatorio para o relay da maquina de
+desenvolvimento:
 
 ```env
+DB_NOVO_HOST=172.16.0.121
+DB_NOVO_PORT=3308
+DB_NOVO_DATABASE=controle-interno
+DB_NOVO_USERNAME=leitura_novo
+DB_NOVO_PASSWORD=outra-senha-forte
+
+DB_LEGADO_HOST=172.16.0.121
+DB_LEGADO_PORT=3308
+DB_LEGADO_DATABASE=aluguel_legado
+DB_LEGADO_USERNAME=leitura_legado
+DB_LEGADO_PASSWORD=senha-forte
+
 DB_RELATORIO_HOST=172.16.0.121
 DB_RELATORIO_PORT=3308
 DB_RELATORIO_DATABASE=aluguel_legado
 DB_RELATORIO_USERNAME=leitura_legado
 DB_RELATORIO_PASSWORD=senha-forte
+
+# O Compose sobrescreve host/porta pelo ambiente; aponte os overrides para o dev.
+DB_NOVO_HOST_CONTAINER=172.16.0.121
+DB_NOVO_PORT_CONTAINER=3308
+DB_LEGADO_HOST_CONTAINER=172.16.0.121
+DB_LEGADO_PORT_CONTAINER=3308
 ```
 
-Recrie o container para aplicar o `.env` (`docker compose up -d --no-build app-automacao`). A barra lateral passa a exibir `Base do relatorio: 172.16.0.121:3308/aluguel_legado` e o botao **Testar conexao da base** valida o caminho antes de sincronizar. Se `DB_RELATORIO_HOST` nao estiver definido, nada muda: o botao usa `DB_LEGADO_*`.
+Recrie o container para aplicar o `.env`:
 
-Se o app mostrar `(2003, "Can't connect to MySQL server ... Connection refused")`, o relay nao esta escutando: rode `docker compose --profile relatorio-local up -d --force-recreate db-relay` na maquina de desenvolvimento e confirme com `ss -ltnp | grep 3308`.
+```bash
+docker compose up -d --no-build --force-recreate app-automacao
+```
 
-> A ponte publica o MySQL na rede local. Use um usuario com `SELECT` apenas e restrinja a porta `3308` ao IP do servidor no firewall, por exemplo: `sudo iptables -I DOCKER-USER -p tcp --dport 3308 ! -s 172.16.0.200 -j DROP`.
+A barra lateral passa a exibir `Base do relatorio: 172.16.0.121:3308/aluguel_legado`; a
+tela de contratos passa a ler `controle-interno` do mesmo relay. O auto-preenchimento usa
+o refatorado; as abas/relatorio usam o legado.
+
+> Consequencia: a maquina de desenvolvimento precisa estar ligada, com o MySQL e o
+> `db-relay` no ar, para o servidor ver contratos e equipamentos. Se o relay cair, o
+> servidor mostra erro de conexao ao carregar/atualizar; as abas ja carregadas continuam
+> no CSV ate o proximo refresh.
+
+Se o app mostrar `(2003, "Can't connect to MySQL server ... Connection refused")`, o relay
+nao esta escutando: rode
+`docker compose --profile relatorio-local up -d --force-recreate db-relay` na maquina de
+desenvolvimento e confirme com `ss -ltnp | grep 3308`.
+
+> A ponte publica o MySQL na rede local. Use usuarios com `SELECT` apenas
+> (`leitura_novo`, `leitura_legado`) e restrinja a porta `3308` ao IP do servidor no
+> firewall, por exemplo:
+> `sudo iptables -I DOCKER-USER -p tcp --dport 3308 ! -s 172.16.0.200 -j DROP`.
+
 
 ## Execucao com Docker
 
