@@ -3,11 +3,20 @@ import numpy as np
 from utils.text_processing import normalizar, limpar_filtro, slugify_key
 from services.dictionary_service import (
     obter_itens_do_contrato,
+    obter_itens_hospedeiros_do_contrato,
     numero_do_contrato,
     aplicar_automacao_no_dataframe,
 )
 from services.locking_service import obter_ids_travados, travar_grupo
-from services.rules_engine import MotorDeRegras
+from services.rules_engine import MotorDeRegras, resumo_kits
+
+
+def _flag_sim_serie(serie):
+    """True onde a célula indica "Sim"/True (checkbox ou texto)."""
+    return serie.map(
+        lambda v: v is True
+        or (isinstance(v, str) and v.strip().upper() in ("SIM", "S", "TRUE", "1", "YES"))
+    )
 
 def renderizar_aba_organizacao(nome_memoria, configuracao_colunas_base, opcoes_contratos):
     df_aba_atual = st.session_state[nome_memoria]
@@ -91,6 +100,18 @@ def renderizar_aba_organizacao(nome_memoria, configuracao_colunas_base, opcoes_c
                 [""] if grupo == SEM_CONTRATO
                 else [""] + obter_itens_do_contrato(nome_memoria, grupo, contract_id=id_grupo)
             )
+            # A6: quando o grupo tem kits, o dropdown passa a listar SOMENTE
+            # itens hospedeiros (types.is_kit = 0) — o item de um kit é o
+            # hospedeiro. Grupos sem kit mantêm a lista completa.
+            tem_kit = (
+                _flag_sim_serie(df_grupo["IS_EXTRA_KIT"]).any()
+                if "IS_EXTRA_KIT" in df_grupo.columns
+                else False
+            )
+            if tem_kit and grupo != SEM_CONTRATO:
+                opcoes_item_grupo = [""] + obter_itens_hospedeiros_do_contrato(
+                    nome_memoria, grupo, contract_id=id_grupo
+                )
             if grupo == SEM_CONTRATO:
                 titulo_grupo = SEM_CONTRATO
             else:
@@ -100,8 +121,12 @@ def renderizar_aba_organizacao(nome_memoria, configuracao_colunas_base, opcoes_c
                 titulo_grupo = f"📄 {numero_grupo} - {grupo}" if numero_grupo else f"📄 {grupo}"
 
             with st.expander(f"{titulo_grupo}  —  {len(df_grupo)} equipamento(s)", expanded=True):
+                # KIT_STATUS é exibido como selo (somente leitura) para as linhas
+                # de kit; as demais colunas de kit ficam ocultas na tabela.
                 config_grupo = dict(configuracao_colunas_base)
-                config_grupo["ITEM_DO_CONTRATO"] = st.column_config.SelectboxColumn("ITEM_DO_CONTRATO", options=opcoes_item_grupo)
+                config_grupo["ITEM_DO_CONTRATO"] = st.column_config.SelectboxColumn(
+                    "ITEM_DO_CONTRATO", options=opcoes_item_grupo
+                )
 
                 df_editado_grupo = st.data_editor(df_grupo, key=f"editor_{nome_memoria}_{slugify_key(grupo)}", num_rows="fixed", width="stretch", column_config=config_grupo)
 
@@ -174,6 +199,13 @@ def renderizar_aba_organizacao(nome_memoria, configuracao_colunas_base, opcoes_c
                             )
                             df_editado_grupo.loc[indices_para_preencher, "CONTRATO"] = novas_colunas["CONTRATO"].values
                             df_editado_grupo.loc[indices_para_preencher, "ITEM_DO_CONTRATO"] = novas_colunas["ITEM_DO_CONTRATO"].values
+                            # A5: propaga as colunas de kit devolvidas pelo motor.
+                            for col in ("IS_EXTRA_KIT", "KIT_PARENT_CONTRACT_ITEM_ID",
+                                        "KIT_TYPE_ID", "KIT_STATUS"):
+                                if col not in df_editado_grupo.columns:
+                                    df_editado_grupo[col] = None
+                                if col in novas_colunas.columns:
+                                    df_editado_grupo.loc[indices_para_preencher, col] = novas_colunas[col].values
 
                     # Atualiza diretamente via IA
                     df_aba_atual.loc[df_editado_grupo.index, df_editado_grupo.columns] = df_editado_grupo
@@ -224,6 +256,28 @@ def renderizar_aba_organizacao(nome_memoria, configuracao_colunas_base, opcoes_c
                             contrato_lock,
                             df_editado_grupo.loc[indices_lock],
                         )
+                    
+                    # A7: relatório de kits (status + motivo + tombos afetados).
+                    resumo = resumo_kits(df_editado_grupo)
+                    report_lines = [
+                        f"Relatório de Kits — {nome_memoria}",
+                        f"Total de kits: {resumo['total_kits']}  |  travados: {qtd_travada}",
+                        "",
+                        "Por KIT_STATUS:",
+                    ]
+                    for status, count in sorted(resumo["por_status"].items()):
+                        report_lines.append(f"  {status}: {count}")
+                    report_lines.append("")
+                    report_lines.append("Por motivo:")
+                    for motivo, count in resumo["por_motivo"].items():
+                        report_lines.append(f"  {motivo}: {count}")
+                    report_lines.append("")
+                    report_lines.append("Tombos de kit:")
+                    for t in resumo["tombos"]:
+                        report_lines.append(f"  - {t}")
+
+                    st.info("\n".join(report_lines))
+                    
                     st.success(f"🔒 {qtd_travada} equipamento(s) travado(s) e salvos em Parquet!")
                     st.rerun()
 

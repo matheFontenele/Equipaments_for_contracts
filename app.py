@@ -202,6 +202,17 @@ def _configuracao_colunas(aba):
             "IS_AVULSO",
             help="Marca o equipamento como avulso.",
         ),
+        # Colunas de apoio/kit: não editáveis na tabela. KIT_STATUS aparece como
+        # selo; as demais ficam ocultas (column_config=None) para não poluir a UI.
+        "tipo_id": None,
+        "tipo_nome": None,
+        "KIT_PARENT_CONTRACT_ITEM_ID": None,
+        "KIT_TYPE_ID": None,
+        "KIT_STATUS": st.column_config.TextColumn(
+            "KIT_STATUS",
+            help="ATRIBUIDO / SEM_PAI / SEM_CONTRATO (selo do kit).",
+            disabled=True,
+        ),
     }
     return configuracao
 

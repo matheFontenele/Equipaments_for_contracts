@@ -1,8 +1,26 @@
 import pandas as pd
 import re
+import logging
 from rapidfuzz import fuzz
 from utils.text_processing import normalizar, tokens_municipio
 from core.config import IS_KIT, DE_PARA_CLIENTES, CLIENTES_IGNORADOS, SUBSTITUICOES_TERMOS, CONTRATOS_POLI_MONO
+from core.database import obter_conexao_novo
+from sqlalchemy import text
+
+logger = logging.getLogger(__name__)
+
+def carregar_catalogo_kits(engine=None):
+    """Return normalized type name -> (type id, is-kit), falling back offline."""
+    try:
+        engine = engine or obter_conexao_novo()
+        with engine.connect() as connection:
+            rows = connection.execute(text("SELECT id, name, is_kit FROM types")).fetchall()
+        catalog = {normalizar(name): (type_id, bool(is_kit)) for type_id, name, is_kit in rows}
+        logger.info("Kit classification source: types (%d types)", len(catalog))
+        return catalog
+    except Exception as exc:
+        logger.warning("Kit classification source: static list (types lookup failed: %s)", exc)
+        return {normalizar(name): (None, True) for name in IS_KIT}
 
 # Palavras que não distinguem contratos no teste de cobertura. Fica no nível do
 # módulo para ser reutilizada pelo índice pré-computado dos contratos.
@@ -54,6 +72,14 @@ class MotorDeRegras:
             if normalizar(chave)
         ]
         self._opcoes_preparadas = self._preparar_opcoes()
+        self.dict_is_kit = carregar_catalogo_kits()
+        # Nomes de tipo marcados como kit, do mais longo ao mais curto: permite
+        # casar o nome do equipamento ao tipo de kit mais específico (Seção A3).
+        self._nomes_kit = sorted(
+            (n for n, (tid, flag) in self.dict_is_kit.items() if flag and n),
+            key=len,
+            reverse=True,
+        )
 
         # 🧠 O CÉREBRO
         self.regras_contrato = [
@@ -138,16 +164,180 @@ class MotorDeRegras:
         equipamentos = (
             sub["EQUIPAMENTO_NOME"].tolist() if "EQUIPAMENTO_NOME" in sub.columns else [""] * n
         )
+        tipos = sub["tipo_nome"].tolist() if "tipo_nome" in sub.columns else [None] * n
 
         pares = [
-            self._processar(contrato, item, cliente, equipamento)
-            for contrato, item, cliente, equipamento in zip(contratos, itens, clientes, equipamentos)
+            self._processar(contrato, item, cliente, equipamento, tipo)
+            for contrato, item, cliente, equipamento, tipo in zip(
+                contratos, itens, clientes, equipamentos, tipos
+            )
         ]
-        return pd.DataFrame(
+        result = pd.DataFrame(
             pares, columns=["CONTRATO", "ITEM_DO_CONTRATO"], index=sub.index
         )
+        # Pós-passe de kits sobre o DataFrame INTEIRO (enxerga hospedeiros já
+        # resolvidos fora do subconjunto), mas devolve só as linhas de indices.
+        combined = df.copy()
+        combined.loc[sub.index, ["CONTRATO", "ITEM_DO_CONTRATO"]] = result
+        combined = self.aplicar_kits_por_cliente(combined)
+        result["CONTRATO"] = combined.loc[sub.index, "CONTRATO"]
+        result["ITEM_DO_CONTRATO"] = combined.loc[sub.index, "ITEM_DO_CONTRATO"]
+        for col in ("IS_EXTRA_KIT", "KIT_PARENT_CONTRACT_ITEM_ID",
+                    "KIT_TYPE_ID", "KIT_STATUS"):
+            if col in combined.columns:
+                result[col] = combined.loc[sub.index, col]
+        return result
 
-    def _processar(self, contrato_atual, item_atual, cliente_bruto, equip_bruto):
+    def classificar_kit(self, equipamento_nome, tipo_nome=None):
+        """Classifica a linha como kit: ``(is_kit, types_id)``.
+
+        O ``dict_is_kit`` vem de ``SELECT id, name, is_kit FROM types``. A
+        classificação usa o NOME DO TIPO do equipamento (``aluguel_tipos.nome``)
+        e, só quando ele falta, cai para o nome do equipamento. Isso evita
+        falsos positivos em que o nome do equipamento cita um kit como acessório
+        ("MICRO ... GRAVADORA DE DVD"). O ``types_id`` devolvido é sempre válido
+        em ``types`` (ou None no fallback offline).
+        """
+        chave_tipo = normalizar(tipo_nome) if tipo_nome is not None else ""
+        if chave_tipo:
+            entrada = self.dict_is_kit.get(chave_tipo)
+            if entrada is not None:
+                return bool(entrada[1]), entrada[0]
+            for chave in self._nomes_kit:
+                if chave in chave_tipo:
+                    return True, self.dict_is_kit[chave][0]
+            # Tipo conhecido que não casa nenhum kit: NÃO é kit.
+            return False, None
+        nome = normalizar(equipamento_nome)
+        if not nome:
+            return False, None
+        entrada = self.dict_is_kit.get(nome)
+        if entrada is not None:
+            return bool(entrada[1]), entrada[0]
+        for chave in self._nomes_kit:
+            if chave in nome:
+                return True, self.dict_is_kit[chave][0]
+        return False, None
+
+    def _preenchido(self, valor):
+        if valor is None:
+            return False
+        try:
+            if pd.isna(valor):
+                return False
+        except (TypeError, ValueError):
+            pass
+        return str(valor).strip().upper() not in ("", "NONE", "NAN", "<NA>")
+
+    def _desempatar_por_familia(self, equipamento_nome, hosts):
+        """Filtra os hospedeiros pela família esperada para o tipo de kit.
+
+        MONITOR/TECLADO -> MICRO/NOTEBOOK; ESTABILIZADOR -> MICRO/NOTEBOOK/
+        IMPRESSORA; NOBREAK -> IMPRESSORA. Sem correspondência, devolve a lista
+        original (o chamador decide: mais de um -> SEM_PAI).
+        """
+        kind = normalizar(equipamento_nome)
+        if any(x in kind for x in ("MONITOR", "TECLADO")):
+            familias = ("MICRO", "NOTEBOOK")
+        elif "ESTAB" in kind:
+            familias = ("MICRO", "NOTEBOOK", "IMPRESSORA")
+        elif "NOBREAK" in kind or "NO BREAK" in kind:
+            familias = ("IMPRESSORA",)
+        else:
+            familias = ()
+        if not familias:
+            return hosts
+        return [
+            h for h in hosts
+            if any(f in normalizar(h.get("ITEM_DO_CONTRATO", "")) for f in familias)
+        ]
+
+    def aplicar_kits_por_cliente(self, df):
+        """Pós-passe (Seção A4): atribui a cada kit o item HOSPEDEIRO do cliente.
+
+        - herda o item quando o grupo (cliente, contrato) tem exatamente 1
+          item hospedeiro resolvido;
+        - com 2+ hospedeiros, desempata por família; sem 1 único item ->
+          ``SEM_PAI`` (nunca usa "primeiro item do contrato");
+        - kit sem contrato -> ``SEM_CONTRATO``;
+        - o hospedeiro nunca é outro kit (não aninha) e pertence ao mesmo grupo.
+        """
+        if df is None or df.empty:
+            return df
+        df = df.copy()
+        for col in ("IS_EXTRA_KIT", "KIT_PARENT_CONTRACT_ITEM_ID",
+                    "KIT_TYPE_ID", "KIT_STATUS"):
+            if col not in df.columns:
+                df[col] = None
+            df[col] = df[col].astype(object)
+        if "tipo_nome" not in df.columns:
+            df["tipo_nome"] = None
+        if "EQUIPAMENTO_NOME" not in df.columns:
+            df["EQUIPAMENTO_NOME"] = ""
+
+        kit_mask = pd.Series(False, index=df.index)
+        tipo_ids = {}
+        for idx in df.index:
+            is_kit, tid = self.classificar_kit(
+                df.at[idx, "EQUIPAMENTO_NOME"], df.at[idx, "tipo_nome"]
+            )
+            kit_mask.at[idx] = bool(is_kit)
+            tipo_ids[idx] = tid
+        df.loc[kit_mask, "IS_EXTRA_KIT"] = True
+
+        # Hospedeiros: linhas que NÃO são kit e têm item resolvido.
+        preenchido = df["ITEM_DO_CONTRATO"].map(self._preenchido)
+        host_mask = (~kit_mask) & preenchido
+
+        for col in ("CLIENTE_NOME", "CONTRATO"):
+            if col not in df.columns:
+                df[col] = None
+
+        for _, grupo in df.groupby(["CLIENTE_NOME", "CONTRATO"], dropna=False):
+            hosts = grupo[host_mask.loc[grupo.index]]
+            vistos = {}
+            for _, h in hosts.iterrows():
+                item_id = h.get("CONTRACT_ITEM_ID")
+                chave = (
+                    "ID:" + str(item_id)
+                    if self._preenchido(item_id)
+                    else "ALIAS:" + normalizar(h.get("ITEM_DO_CONTRATO", ""))
+                )
+                vistos.setdefault(chave, h)
+            hosts_unicos = list(vistos.values())
+
+            for idx in grupo.index[kit_mask.loc[grupo.index]]:
+                df.at[idx, "KIT_TYPE_ID"] = tipo_ids.get(idx)
+                if not self._preenchido(df.at[idx, "CONTRATO"]):
+                    df.at[idx, "KIT_STATUS"] = "SEM_CONTRATO"
+                    df.at[idx, "ITEM_DO_CONTRATO"] = None
+                    df.at[idx, "KIT_PARENT_CONTRACT_ITEM_ID"] = None
+                    continue
+                candidatos = hosts_unicos
+                if len(hosts_unicos) > 1:
+                    candidatos = self._desempatar_por_familia(
+                        df.at[idx, "EQUIPAMENTO_NOME"], hosts_unicos
+                    )
+                if len(candidatos) == 1:
+                    pai = candidatos[0]
+                    apelido_pai = pai.get("ITEM_DO_CONTRATO")
+                    parent_id = pai.get("CONTRACT_ITEM_ID")
+                    if not self._preenchido(parent_id):
+                        parent_id = self._id_item_do_contrato(
+                            df.at[idx, "CONTRATO"], apelido_pai
+                        )
+                    df.at[idx, "ITEM_DO_CONTRATO"] = apelido_pai
+                    df.at[idx, "KIT_PARENT_CONTRACT_ITEM_ID"] = (
+                        parent_id if self._preenchido(parent_id) else None
+                    )
+                    df.at[idx, "KIT_STATUS"] = "ATRIBUIDO"
+                else:
+                    df.at[idx, "ITEM_DO_CONTRATO"] = None
+                    df.at[idx, "KIT_PARENT_CONTRACT_ITEM_ID"] = None
+                    df.at[idx, "KIT_STATUS"] = "SEM_PAI"
+        return df
+
+    def _processar(self, contrato_atual, item_atual, cliente_bruto, equip_bruto, tipo_bruto=None):
         # Contrato que já veio na linha (manual/rodada anterior). O auto-preenchimento
         # não pode apagar esse vínculo, mesmo em kit sem item.
         contrato_original = contrato_atual
@@ -182,7 +372,11 @@ class MotorDeRegras:
             contrato_atual, item_atual = regra(cliente, equip_nome, contrato_atual, item_atual)
 
         # 4. 🛡️ ESCUDO DE KITS (Pós-Processamento)
-        is_kit = bool(_KIT_REGEX and _KIT_REGEX.search(equip_nome))
+        # Classifica pelo NOME DO TIPO (catálogo types.is_kit), com fallback para
+        # a lista estática IS_KIT quando o catálogo não estiver disponível.
+        is_kit, _tipo_kit = self.classificar_kit(equip_nome, tipo_bruto)
+        if not is_kit:
+            is_kit = bool(_KIT_REGEX and _KIT_REGEX.search(equip_nome))
 
         if is_kit:
             # Se a IA achou um item oficial faturável no contrato, concedemos o salvo-conduto.
@@ -507,6 +701,32 @@ class MotorDeRegras:
     # =======================================================================
     # 🔧 MÉTODOS AUXILIARES
     # =======================================================================
+    def _id_item_do_contrato(self, contrato_texto, item_apelido):
+        """``contract_items.id`` do item (pelo apelido) dentro do contrato.
+
+        Usado para preencher ``KIT_PARENT_CONTRACT_ITEM_ID`` no pós-passe, já
+        que o item do hospedeiro pode ter sido resolvido pelo motor nesta
+        mesma rodada (e ainda não ter passado pela validação de IDs).
+        """
+        if self._vazio(contrato_texto) or self._vazio(item_apelido):
+            return None
+        c_norm = normalizar(contrato_texto)
+        if c_norm in self.dict_mestre:
+            chave = c_norm
+        else:
+            chave = next(
+                (k for k in self.dict_mestre
+                 if k.startswith(c_norm + " ") or c_norm.startswith(k + " ")),
+                None,
+            )
+        if not chave:
+            return None
+        itens = self.dict_mestre[chave].get("itens") or {}
+        entrada = itens.get(normalizar(item_apelido))
+        if entrada:
+            return entrada.get("id")
+        return None
+
     def _obter_itens_do_contrato(self, contrato_texto):
         if not self.dict_mestre or self._vazio(contrato_texto):
             return []
@@ -553,3 +773,54 @@ class MotorDeRegras:
             ]
             self._cache_itens_normalizados[cache_key] = cache
         return cache
+
+
+# =======================================================================
+# 📊 RELATÓRIO DE KITS (Seção A7 do PLANO_KITS)
+# =======================================================================
+STATUS_KIT_MOTIVOS = ("SEM_CONTRATO", "SEM_PAI", "TIPO_NAO_KIT", "PAI_INVALIDO")
+
+
+def _flag_sim(serie):
+    """True onde a célula indica "Sim"/True (checkbox ou texto)."""
+    def _conv(valor):
+        if valor is True:
+            return True
+        if isinstance(valor, str) and valor.strip().upper() in ("SIM", "S", "TRUE", "1", "YES"):
+            return True
+        return False
+    return serie.map(_conv)
+
+
+def resumo_kits(df):
+    """Contagens de kits por ``KIT_STATUS`` e por motivo, + tombos afetados.
+
+    Usado pelo relatório do lote (UI) e pelo gate diagnóstico. Devolve zeros
+    quando não há coluna ``IS_EXTRA_KIT`` ou nenhum kit.
+    """
+    vazio = {
+        "total_kits": 0,
+        "por_status": {},
+        "por_motivo": {m: 0 for m in STATUS_KIT_MOTIVOS},
+        "tombos": [],
+    }
+    if df is None or getattr(df, "empty", True) or "IS_EXTRA_KIT" not in df.columns:
+        return vazio
+    kit_mask = _flag_sim(df["IS_EXTRA_KIT"])
+    kits = df[kit_mask]
+    if kits.empty:
+        return vazio
+    status = (
+        kits["KIT_STATUS"].fillna("SEM_STATUS").astype(str)
+        if "KIT_STATUS" in kits.columns
+        else pd.Series(["SEM_STATUS"] * len(kits), index=kits.index)
+    )
+    por_status = {str(k): int(v) for k, v in status.value_counts().items()}
+    por_motivo = {m: int((status == m).sum()) for m in STATUS_KIT_MOTIVOS}
+    tombos = kits["TOMBO"].astype(str).tolist() if "TOMBO" in kits.columns else []
+    return {
+        "total_kits": int(len(kits)),
+        "por_status": por_status,
+        "por_motivo": por_motivo,
+        "tombos": tombos,
+    }

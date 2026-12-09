@@ -137,9 +137,12 @@ def buscar_dados_por_orgao(engine_legado, lista_ids):
             alq.id AS id_equipamento, 
             alq.numero AS tombo, 
             alq.nome AS nome_equipamentos, 
+            alq.tipo_id AS tipo_id,
+            tip.nome AS tipo_nome,
             mov.orgao_id AS orgao_id,
             mov.data AS data 
         FROM aluguel_equipamentos alq
+        LEFT JOIN aluguel_tipos tip           ON tip.id = alq.tipo_id
         INNER JOIN aluguel_movimento_itens movi ON movi.equipamento_id = alq.id
         INNER JOIN aluguel_movimento mov       ON movi.movimento_id = mov.id
         INNER JOIN aluguel_clientes cli        ON mov.cliente_id = cli.id

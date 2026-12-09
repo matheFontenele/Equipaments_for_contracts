@@ -194,10 +194,61 @@ def obter_itens_do_contrato(aba, contrato_bruto, dict_mestre=None, contract_id=N
 
     return sorted({item_info["apelido_original"] for item_info in node["itens"].values()})
 
+
+_CATALOGO_KITS_CACHE = None
+
+
+def _catalogo_kits_normalizado():
+    """Catálogo ``types.is_kit`` (nome normalizado -> ``(id, is_kit)``), cacheado."""
+    global _CATALOGO_KITS_CACHE
+    if _CATALOGO_KITS_CACHE is None:
+        from services.rules_engine import carregar_catalogo_kits
+        try:
+            _CATALOGO_KITS_CACHE = carregar_catalogo_kits()
+        except Exception:
+            _CATALOGO_KITS_CACHE = {}
+    return _CATALOGO_KITS_CACHE
+
+
+def _item_e_kit(apelido, catalogo=None):
+    """Heurística A6: o apelido do item corresponde a um tipo de kit?"""
+    if catalogo is None:
+        catalogo = _catalogo_kits_normalizado()
+    nome = normalizar(apelido)
+    if not nome:
+        return False
+    entrada = catalogo.get(nome)
+    if entrada is not None:
+        return bool(entrada[1])
+    for chave, (_tid, flag) in catalogo.items():
+        if flag and chave and (chave in nome or nome in chave):
+            return True
+    return False
+
+
+def obter_itens_hospedeiros_do_contrato(aba, contrato_bruto, dict_mestre=None, contract_id=None):
+    """Itens do contrato candidatos a HOSPEDEIRO de um kit (``types.is_kit = 0``).
+
+    Remove os itens cujo apelido casa com um tipo de kit; o restante é o que o
+    dropdown de um kit pode oferecer (Seção A6 do PLANO_KITS).
+    """
+    itens = obter_itens_do_contrato(
+        aba, contrato_bruto, dict_mestre=dict_mestre, contract_id=contract_id
+    )
+    catalogo = _catalogo_kits_normalizado()
+    return [item for item in itens if not _item_e_kit(item, catalogo)]
+
 # Colunas de classificação preenchidas pelo usuário na tabela.
 COLUNAS_FLAGS = ("IS_EXTRA_KIT", "IS_AVULSO")
-# Flags que são zeradas ("Não") quando um item de contrato é escolhido.
+# Colunas de kit exportadas para o parquet (contrato exato com o loader).
+COLUNAS_KIT = ("KIT_PARENT_CONTRACT_ITEM_ID", "KIT_TYPE_ID", "KIT_STATUS")
+# Flags zeradas quando o usuário muda a flag para "Não" (regra 2): sair de kit
+# remove o vínculo, então IS_EXTRA_KIT entra aqui.
 FLAGS_ZERADAS_COM_ITEM = ("IS_EXTRA_KIT", "IS_AVULSO")
+# Flag zerada apenas por ESCOLHER um item de contrato (regra 1). IS_EXTRA_KIT
+# NÃO entra: no modelo novo o item de um kit é o HOSPEDEIRO do kit e deve
+# coexistir com a flag (Seção A2 do PLANO_KITS).
+FLAGS_ZERADAS_AO_ESCOLHER_ITEM = ("IS_AVULSO",)
 
 def _flag_para_bool(valor):
     """Converte o valor da célula (checkbox/Sim/Não/vazio) em True/False/None."""
@@ -228,11 +279,12 @@ def _serie_preenchida(serie):
     return serie.notna() & (serie.astype(str).str.strip() != "")
 
 def aplicar_regras_flags(df_novo, df_anterior=None):
-    """Regras de IS_EXTRA_KIT / IS_AVULSO.
+    """Regras de IS_EXTRA_KIT / IS_AVULSO (modelo novo: kit tem hospedeiro).
 
-    1. Ao escolher um item de contrato, ``IS_EXTRA_KIT`` e ``IS_AVULSO``
-       passam para "Não" (False).
-    2. Se depois o usuário mudar ``IS_EXTRA_KIT`` ou ``IS_AVULSO`` para "Não"
+    1. Ao escolher um item de contrato, apenas ``IS_AVULSO`` vai para "Não".
+       ``IS_EXTRA_KIT`` **não** é zerado: o item de um kit é o item HOSPEDEIRO
+       do kit e a flag coexiste com ele (Seção A2 do PLANO_KITS).
+    2. Se o usuário mudar ``IS_EXTRA_KIT`` ou ``IS_AVULSO`` para "Não"
        (vindo de "Sim"/vazio), o item de contrato é apagado:
        ``ITEM_DO_CONTRATO`` e ``CONTRACT_ITEM_ID`` recebem ``None``.
     3. ``IS_AVULSO`` marcado ("Sim") desliga o equipamento do contrato:
@@ -241,8 +293,9 @@ def aplicar_regras_flags(df_novo, df_anterior=None):
        cliente. É invariante: vale em qualquer chamada das regras (carga,
        edição, batch), sem depender de ``df_anterior``.
 
-    ``IS_EXTRA_KIT`` não mexe em contrato/item: o kit permanece no grupo do
-    contrato, apenas com a caixa marcada.
+    Exceção explícita: ``IS_EXTRA_KIT = Sim`` exige ``ITEM_DO_CONTRATO``
+    preenchido **ou** ``KIT_STATUS='SEM_PAI'``. Um kit sem item e sem o selo de
+    ``SEM_PAI`` é marcado como ``SEM_PAI`` (não é esvaziado silenciosamente).
 
     ``df_anterior`` é o estado da tabela antes da edição; sem ele (carga
     inicial/batch) só a regra 1 é aplicada a linhas ainda sem valor.
@@ -279,11 +332,11 @@ def aplicar_regras_flags(df_novo, df_anterior=None):
     else:
         # Sem estado anterior, só define o "Não" onde a flag ainda não existe.
         setou_item = item_agora
-        for col in FLAGS_ZERADAS_COM_ITEM:
+        for col in FLAGS_ZERADAS_AO_ESCOLHER_ITEM:
             setou_item = setou_item & df_novo[col].isna()
 
     if setou_item.any():
-        for col in FLAGS_ZERADAS_COM_ITEM:
+        for col in FLAGS_ZERADAS_AO_ESCOLHER_ITEM:
             df_novo.loc[setou_item, col] = False
 
     # Regra 3: avulso fica atrelado apenas ao cliente.
@@ -295,6 +348,24 @@ def aplicar_regras_flags(df_novo, df_anterior=None):
                 eh_avulso,
                 ["CONTRATO", "CONTRACT_ID", "ITEM_DO_CONTRATO", "CONTRACT_ITEM_ID"],
             ] = None
+
+    # A2: um kit pode ter o item HOSPEDEIRO preenchido. Se ficar sem item,
+    # exige um status explícito de kit sem pai/contrato (SEM_PAI, SEM_CONTRATO,
+    # TIPO_NAO_KIT, PAI_INVALIDO). Só marcamos SEM_PAI quando não houver status
+    # algum — nunca sobrescrevemos um status já atribuído pelo pós-passe.
+    if "KIT_STATUS" in df_novo.columns:
+        kits = _serie_flag(df_novo["IS_EXTRA_KIT"]) == True
+        sem_item = ~_serie_preenchida(df_novo["ITEM_DO_CONTRATO"])
+        status = df_novo["KIT_STATUS"]
+        status_ausente = (
+            status.isna()
+            | (status.astype(str).str.strip().isin(["", "None", "nan", "NaN", "SEM_STATUS"]))
+        )
+        invalidos = kits & sem_item & status_ausente
+        if invalidos.any():
+            df_novo.loc[invalidos, "KIT_STATUS"] = "SEM_PAI"
+            df_novo.loc[invalidos, "ITEM_DO_CONTRATO"] = None
+            df_novo.loc[invalidos, "CONTRACT_ITEM_ID"] = None
 
     return df_novo
 
@@ -415,9 +486,24 @@ def montar_colunas_base(df_bruto, aba, existente=None):
     df_montado['TOMBO'] = df_bruto['tombo'].apply(valor_seguro_para_texto)
     df_montado['EQUIPAMENTO_NOME'] = df_bruto['nome_equipamentos'].apply(valor_seguro_para_texto)
     df_montado['ORGAO_ID'] = df_bruto['orgao_id'].apply(valor_seguro_para_texto)
+    # Tipo do equipamento: id (legado, ``aluguel_tipos.id``) e nome do tipo
+    # (``aluguel_tipos.nome``). A classificação de kit (A3) usa o NOME do tipo,
+    # porque o id do legado é de outro espaço que ``types.id`` no banco novo.
+    df_montado['tipo_id'] = (
+        df_bruto['tipo_id'].apply(valor_seguro_para_texto)
+        if 'tipo_id' in df_bruto.columns
+        else None
+    )
+    df_montado['tipo_nome'] = (
+        df_bruto['tipo_nome'].apply(valor_seguro_para_texto)
+        if 'tipo_nome' in df_bruto.columns
+        else None
+    )
 
-    # Substituímos as colunas legadas pelo CONTRACT_ITEM_ID
-    colunas_restantes = ["CONTRACT_ID", "CONTRATO", "CONTRACT_ITEM_ID", "ITEM_DO_CONTRATO", *COLUNAS_FLAGS]
+    # Substituímos as colunas legadas pelo CONTRACT_ITEM_ID; as colunas de kit
+    # entram já vazias para o parquet exportar sempre os mesmos nomes (A5).
+    colunas_restantes = ["CONTRACT_ID", "CONTRATO", "CONTRACT_ITEM_ID", "ITEM_DO_CONTRATO",
+                         *COLUNAS_FLAGS, *COLUNAS_KIT]
     for col in colunas_restantes:
         df_montado[col] = None
 
@@ -430,7 +516,7 @@ def montar_colunas_base(df_bruto, aba, existente=None):
             map_item = df_existente.dropna(subset=['ITEM_DO_CONTRATO']).set_index('EQUIPAMENTO_ID')['ITEM_DO_CONTRATO'].to_dict()
             df_montado['CONTRATO'] = df_montado['EQUIPAMENTO_ID'].map(map_contrato).replace({np.nan: None})
             df_montado['ITEM_DO_CONTRATO'] = df_montado['EQUIPAMENTO_ID'].map(map_item).replace({np.nan: None})
-            for col in COLUNAS_FLAGS:
+            for col in (*COLUNAS_FLAGS, *COLUNAS_KIT):
                 if col not in df_existente.columns:
                     continue
                 mapa_flag = (
